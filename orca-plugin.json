@@ -1,0 +1,40 @@
+{
+  "manifestVersion": 2,
+  "id": "pets-macos",
+  "name": "Orca Pets",
+  "version": "1.1.0",
+  "license": "GPL-3.0-only",
+  "description": "macOS 浮动桌宠，跟随 Orca 任务状态播放动画，支持导入 Codex 宠物。",
+  "engines": {
+    "orca": ">=1.4.321"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "worker.mjs",
+  "capabilities": [
+    {
+      "kind": "agent:read"
+    }
+  ],
+  "contributes": {
+    "events": [
+      {
+        "on": "agent.status.changed"
+      }
+    ],
+    "commands": [
+      {
+        "id": "pet.open",
+        "title": "Orca Pets：启动或打开菜单"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "pet",
+        "text": "Orca Pets",
+        "tooltip": "启动桌宠或打开宠物菜单",
+        "command": "pet.open"
+      }
+    ]
+  }
+}
