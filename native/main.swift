@@ -7,8 +7,11 @@ let orca =
   NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.stablyai.orca")
   ?? URL(fileURLWithPath: "/Applications/Orca.app")
 struct TaskInfo: Decodable {
+  let workspace: String?, repo: String?, kind: String?, paneKey: String?
   let orcaSessionId: String?, state: String?, title: String?, agent: String?,
     lastAssistantMessage: String?, updatedAt: Double?
+  var unread = false
+  var included: Bool { needs || state == "working" || (state == "done" && unread) }
   var needs: Bool { state == "blocked" || state == "waiting" }
   var label: String { String((title ?? agent ?? "Orca").prefix(60)) }
 }
@@ -24,22 +27,11 @@ struct Reply: Decodable {
   }
   let result: Result
 }
-func notices(_ old: [String: TaskInfo]?, _ rows: [TaskInfo]) -> [TaskInfo] {
-  rows.filter { t in
-    guard let id = t.orcaSessionId, let old else { return false }
-    let prev = old[id]
-    if t.needs { return prev?.needs != true }
-    guard t.state == "done", let p = prev else { return false }
-    return p.state == "working" || p.needs
-      || (p.state == "done" && (t.updatedAt ?? 0) > (p.updatedAt ?? 0)
-        && p.lastAssistantMessage != t.lastAssistantMessage)
-  }.sorted { $0.needs && !$1.needs }
-}
-func fetch(_ host: String) -> Reply.Result? {
+func cli(_ args: [String]) -> Data? {
   let p = Process()
   let pipe = Pipe()
   p.executableURL = orca.appendingPathComponent("Contents/Resources/bin/orca")
-  p.arguments = ["agent", "list", "--json", "--environment", host]
+  p.arguments = args
   p.standardOutput = pipe
   p.standardError = FileHandle.nullDevice
   do { try p.run() } catch { return nil }
@@ -47,8 +39,9 @@ func fetch(_ host: String) -> Reply.Result? {
   let data = pipe.fileHandleForReading.readDataToEndOfFile()
   p.waitUntilExit()
   guard p.terminationStatus == 0 else { return nil }
-  return try? JSONDecoder().decode(Reply.self, from: data).result
+  return data
 }
+
 func makePanel(_ size: NSSize) -> NSPanel {
   let p = NSPanel(
     contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless, .nonactivatingPanel],
@@ -77,6 +70,7 @@ func petSize(_ scale: Int) -> NSSize {
   return NSSize(width: (108 * factor).rounded(), height: (117 * factor).rounded())
 }
 class Pet: NSView {
+  var badge = 0 { didSet { if oldValue != badge { needsDisplay = true } } }
   var image: NSImage
   var row = 0, frameIndex = 0, start = NSPoint.zero, origin = NSPoint.zero, dragged = false
   init(_ img: NSImage) {
@@ -102,6 +96,25 @@ class Pet: NSView {
       from: NSRect(
         x: frameIndex * 192, y: Int(image.size.height) - (row + 1) * 208, width: 192, height: 208),
       operation: .sourceOver, fraction: 1)
+    if badge > 0 {
+      let text = (badge > 99 ? "99+" : String(badge)) as NSString
+      let pointSize = max(10, min(15, bounds.width * 0.1))
+      let attrs: [NSAttributedString.Key: Any] = [
+        .font: NSFont.systemFont(ofSize: pointSize, weight: .bold), .foregroundColor: NSColor.white,
+      ]
+      let size = text.size(withAttributes: attrs)
+      let h = ceil(size.height + 5)
+      let w = max(h, ceil(size.width + 10))
+      let r = NSRect(x: bounds.maxX - w - 3, y: bounds.maxY - h - 3, width: w, height: h)
+      let path = NSBezierPath(roundedRect: r, xRadius: h / 2, yRadius: h / 2)
+      NSColor.systemRed.setFill()
+      path.fill()
+      NSColor.white.setStroke()
+      path.lineWidth = 1.5
+      path.stroke()
+      text.draw(
+        at: NSPoint(x: r.midX - size.width / 2, y: r.midY - size.height / 2), withAttributes: attrs)
+    }
   }
   override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
   override func mouseDown(with event: NSEvent) {
@@ -134,11 +147,17 @@ class Pet: NSView {
 class Bubble: NSVisualEffectView {
   override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
   override func hitTest(_ point: NSPoint) -> NSView? { super.hitTest(point) == nil ? nil : self }
-  override func mouseDown(with event: NSEvent) { controller.openOrca() }
+  override func mouseDown(with event: NSEvent) {
+    if let d = controller.noticeTarget { controller.jump(d) } else { controller.summary() }
+  }
 }
 class Companion: NSObject {
+  let inbox = makePanel(NSSize(width: 344, height: 354)), scroll = NSScrollView()
+  var listSignature = "", navigating = false, noticeTarget: Destination?
   let pet: Pet, win: NSPanel, pop = makePanel(NSSize(width: 266, height: 92))
   let header = NSTextField(labelWithString: ""), body = NSTextField(wrappingLabelWithString: "")
+
+  var refreshedAt = [String: Date]()
   var cache = [String: [String: TaskInfo]](), busy = Set<String>(), offline = Set<String>(),
     partial = Set<String>()
   var until = Date.distantPast, cheer = Date.distantPast, ticks = 0
@@ -147,7 +166,7 @@ class Companion: NSObject {
   var tasks: [TaskInfo] {
     hosts.flatMap { h in offline.contains(h) ? [] : Array(cache[h, default: [:]].values) }
   }
-  var waiting: Int { tasks.filter { $0.needs }.count }
+  var waiting: Int { destinations.filter { $0.rank < 2 }.count }
   var working: Int { tasks.filter { $0.state == "working" }.count }
   var status: String { "工作中 \(working)   ·   待处理 \(waiting)" }
   let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -179,10 +198,16 @@ class Companion: NSObject {
     restore()
     win.orderFrontRegardless()
     listenForPlugin()
+    NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) {
+      [weak self] _ in
+      guard let self, self.inbox.isVisible else { return }
+      self.hideList()
+    }
     NotificationCenter.default.addObserver(
       self, selector: #selector(restore), name: NSApplication.didChangeScreenParametersNotification,
       object: nil)
     poll()
+
     Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { _ in self.poll() }
     Timer.scheduledTimer(withTimeInterval: 0.125, repeats: true) { _ in self.tick() }
   }
@@ -198,6 +223,7 @@ class Companion: NSObject {
     let area = (NSScreen.screens.first { $0.frame.contains(center) } ?? NSScreen.main!).visibleFrame
     let q = clamp(p, size, area)
     win.setFrameOrigin(q)
+    if inbox.isVisible { positionList() }
     let bubble = pop.frame.size
     let top = q.y + size.height
     let y = top + bubble.height > area.maxY ? q.y - bubble.height - 4 : top
@@ -216,7 +242,9 @@ class Companion: NSObject {
   }
   func tick() {
     if pop.isVisible && Date() > until { pop.orderOut(nil) }
-    let row = pet.dragged ? 1 : waiting > 0 ? 3 : Date() < cheer ? 4 : working > 0 ? 7 : 0
+    let row =
+      pet.dragged
+      ? 1 : tasks.contains(where: { $0.needs }) ? 3 : Date() < cheer ? 4 : working > 0 ? 7 : 0
     ticks += 1
     if row != pet.row {
       pet.row = row
@@ -229,28 +257,20 @@ class Companion: NSObject {
     }
     pet.needsDisplay = true
   }
-  func say(_ title: String, _ text: String, _ seconds: Double = 10) {
+  func say(_ title: String, _ text: String, _ seconds: Double = 10, _ target: Destination? = nil) {
+    noticeTarget = target
+    if inbox.isVisible { return }
     header.stringValue = title
     body.stringValue = text
     until = Date().addingTimeInterval(seconds)
     pop.orderFrontRegardless()
   }
-  @objc func summary() {
-    if pet.image.size.width == 192 {
-      say("Orca Pets", "点击爪印导入宠物，或右键选择已有宠物。")
-      return
-    }
-    let t = tasks.first { $0.needs } ?? tasks.first { $0.state == "working" }
-    let issues = offline.union(partial)
-    say(
-      status,
-      issues.isEmpty
-        ? t?.label ?? "暂无进行中的任务，点这里打开 Orca" : "状态不完整 · " + issues.sorted().joined(separator: ", "))
-  }
   @objc func openOrca() {
+    hideList()
     pop.orderOut(nil)
     NSWorkspace.shared.openApplication(at: orca, configuration: .init())
   }
+  var pluginRefreshes = 0
   var scheduledRefresh = false
   var refreshAfterFetch = false
   var displayingMenu = false
@@ -286,6 +306,7 @@ class Companion: NSObject {
         self.refreshAfterFetch = true
         return
       }
+      self.pluginRefreshes += 1
       self.poll(localOnly: true)
     }
   }
@@ -299,6 +320,7 @@ class Companion: NSObject {
     }
   }
   func receive(_ h: String, _ result: Reply.Result?) {
+    defer { syncIndicators() }
     busy.remove(h)
     if h == "local" && refreshAfterFetch {
       refreshAfterFetch = false
@@ -325,13 +347,21 @@ class Companion: NSObject {
     }
     offline.remove(h)
     if result.truncated == true { partial.insert(h) } else { partial.remove(h) }
-    let events = notices(cache[h], result.agents)
     let first = cache[h] == nil
+    let events = result.agents.filter { t in
+      guard !first, let id = t.orcaSessionId else { return false }
+      let previous = cache[h]?[id]
+      if t.needs { return previous?.needs != true }
+      return t.state == "done" && t.unread
+        && (previous?.state != "done" || previous?.unread != true)
+    }.sorted { a, b in a.needs != b.needs ? a.needs : (a.updatedAt ?? 0) > (b.updatedAt ?? 0) }
     var next = [String: TaskInfo]()
     for t in result.agents { if let id = t.orcaSessionId { next[id] = t } }
+    refreshedAt[h] = Date()
     cache[h] = next
     item.button?.toolTip = status
     if let t = events.first {
+      sidebar.prepare()
       let more = events.count > 1 ? " 等 \(events.count) 条" : ""
       let msg =
         prefs.bool(forKey: "preview")
@@ -339,9 +369,10 @@ class Companion: NSObject {
       if !t.needs { cheer = Date().addingTimeInterval(3) }
       say(
         (t.needs ? "需要你处理" : "本轮已结束") + " · " + h + more,
-        t.label + (msg.isEmpty ? "" : "\n" + String(msg.prefix(90))), t.needs ? 20 : 12)
-    } else if first && h == "local" {
-      summary()
+        t.label + (msg.isEmpty ? "" : "\n" + String(msg.prefix(90))), t.needs ? 20 : 12,
+        Destination(host: h, task: t))
+    } else if first && h == "local" && tasks.contains(where: { $0.needs }) {
+      say(status, "点击查看待处理会话")
     }
   }
   func select(_ skin: Skin) throws {
@@ -378,6 +409,10 @@ class Companion: NSObject {
       }
     }
   }
+  @objc func requestFastNavigation() {
+    let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
+    _ = AXIsProcessTrustedWithOptions(options)
+  }
   func menu() -> NSMenu {
     let m = NSMenu()
     func add(_ title: String, _ action: Selector, _ key: String = "") {
@@ -390,6 +425,7 @@ class Companion: NSObject {
     }
     add("查看任务状态", #selector(summary))
     add("打开 Orca", #selector(openOrca))
+    if !AXIsProcessTrusted() { add("启用快速跳转…", #selector(requestFastNavigation)) }
     m.addItem(.separator())
     let skins = NSMenu()
     for skin in Skin.all() {
@@ -423,10 +459,12 @@ class Companion: NSObject {
     prefs.set(!prefs.bool(forKey: k), forKey: k)
     item.menu = menu()
     pop.orderOut(nil)
+    if inbox.isVisible { drawList() }
     if k == "remote" {
       cache = cache.filter { $0.key == "local" }
       offline = []
       partial = []
+      syncIndicators()
       poll()
     }
   }
@@ -456,17 +494,19 @@ if CommandLine.arguments.contains("--check-bundle") {
   let empty = startup(choices: [])
   precondition(empty.size.width == 192)
   precondition(!safe("../escape") && !safe("/absolute") && safe("assets/sheet.png"))
-  func task(_ state: String) -> TaskInfo {
-    TaskInfo(
-      orcaSessionId: "example", state: state, title: nil, agent: nil, lastAssistantMessage: nil,
-      updatedAt: nil)
-  }
-  for (a, b, n) in [
-    ("working", "waiting", 1), ("working", "blocked", 1), ("working", "done", 1),
-    ("done", "done", 0), ("waiting", "waiting", 0), ("waiting", "working", 0),
-  ] {
-    precondition(notices(["example": task(a)], [task(b)]).count == n)
-  }
+  let test = Destination(
+    host: "local",
+    task: TaskInfo(
+      workspace: "project", repo: "project", kind: "chat", paneKey: nil, orcaSessionId: "demo",
+      state: "done", title: "Test, abc", agent: "codex", lastAssistantMessage: nil, updatedAt: nil))
+  precondition(Sidebar.section("5 container\n  7 container\n    8 button (expanded) 收起对话") == "5")
+  let row = "19 button Test, abc, Codex, project, 已完成"
+  precondition(buttonFor(test, tree: row) == "19")
+  precondition(buttonFor(test, tree: row + "\n" + row) == nil)
+  precondition(buttonFor(test, tree: row.replacingOccurrences(of: "已完成", with: "已关闭")) == nil)
+  precondition(
+    buttonFor(test, tree: row.replacingOccurrences(of: "project", with: "another")) == nil)
+  testActivity()
   print("Orca Pets checks passed")
   exit(0)
 }

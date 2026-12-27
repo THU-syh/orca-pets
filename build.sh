@@ -4,7 +4,7 @@ cd "$(dirname "$0")"
 app="Orca Pets.app"
 mkdir -p .build "$app/Contents/MacOS" "$app/Contents/Resources"
 for arch in arm64 x86_64; do
-  swiftc -O -target "$arch-apple-macosx13.0" native/main.swift native/Library.swift -o ".build/$arch"
+  swiftc -O -target "$arch-apple-macosx13.0" native/*.swift -o ".build/$arch"
 done
 lipo -create .build/arm64 .build/x86_64 -output "$app/Contents/MacOS/OrcaPets"
 cat > "$app/Contents/Info.plist" <<'PLIST'
@@ -14,8 +14,8 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <key>CFBundleIdentifier</key><string>local.orcapets.desktop</string>
 <key>CFBundleName</key><string>Orca Pets</string>
 <key>CFBundleDisplayName</key><string>Orca Pets</string>
-<key>CFBundleVersion</key><string>5</string>
-<key>CFBundleShortVersionString</key><string>1.1.0</string>
+<key>CFBundleVersion</key><string>9</string>
+<key>CFBundleShortVersionString</key><string>1.2.0</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>LSMinimumSystemVersion</key><string>13.0</string>
 <key>LSUIElement</key><true/>

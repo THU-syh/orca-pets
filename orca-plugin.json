@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "pets-macos",
   "name": "Orca Pets",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "license": "GPL-3.0-only",
   "description": "macOS 浮动桌宠，跟随 Orca 任务状态播放动画，支持导入 Codex 宠物。",
   "engines": {
